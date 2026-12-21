@@ -13,6 +13,7 @@ import firebase_admin
 from firebase_admin import credentials
 from firebase_admin import firestore
 import tradfi_filter
+import radar_digest
 
 # 配置日志
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -255,23 +256,22 @@ class OIMonitor:
             hist_url = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={symbol}&period=1h&limit=25"
             hist_resp = self.request_with_retry(hist_url)
 
-            oi_chg_2h = 0.0
-            oi_chg_1d = 0.0
             # 注意：空列表也要挡住，否则下面的索引会抛 IndexError
-            if isinstance(hist_resp, list) and len(hist_resp) >= 3:
-                oi_2h_ago = float(hist_resp[-3]['sumOpenInterest'])
-                if oi_2h_ago > 0:
-                    oi_chg_2h = (oi_now - oi_2h_ago) / oi_2h_ago * 100
-                oi_24h_ago = float(hist_resp[0]['sumOpenInterest'])
-                if oi_24h_ago > 0:
-                    oi_chg_1d = (oi_now - oi_24h_ago) / oi_24h_ago * 100
+            if not isinstance(hist_resp, list) or len(hist_resp) != 25:
+                return 0, 0, 0, 1.0
+            if min(float(hist_resp[k]['sumOpenInterest']) for k in (-3, 0)) <= 0:
+                return 0, 0, 0, 1.0
+            oi_2h_ago = float(hist_resp[-3]['sumOpenInterest'])
+            oi_24h_ago = float(hist_resp[0]['sumOpenInterest'])
+            oi_chg_2h = (oi_now - oi_2h_ago) / oi_2h_ago * 100
+            oi_chg_1d = (oi_now - oi_24h_ago) / oi_24h_ago * 100
 
             # LS Ratio（过去2小时）
             ls_url = f"https://fapi.binance.com/futures/data/topLongShortPositionRatio?symbol={symbol}&period=2h&limit=1"
             ls_resp = self.request_with_retry(ls_url)
-            ls_ratio = 1.0
-            if isinstance(ls_resp, list) and ls_resp:
-                ls_ratio = float(ls_resp[0]['longShortRatio'])
+            if not isinstance(ls_resp, list) or not ls_resp:
+                return 0, 0, 0, 1.0
+            ls_ratio = float(ls_resp[0]['longShortRatio'])
 
             return oi_now, oi_chg_2h, oi_chg_1d, ls_ratio
         except Exception as e:
@@ -435,7 +435,9 @@ class OIMonitor:
         s = ticker['symbol']
         try:
             oi_val, oi_chg, oi_chg_1d, ls = self.get_real_oi_growth(s)
-            funding = float(premium['lastFundingRate']) * 100 if premium else 0
+            if oi_val <= 0 or not premium:
+                return None
+            funding = float(premium['lastFundingRate']) * 100
             return {
                 "symbol": s,
                 "price": float(ticker['lastPrice']),
@@ -580,6 +582,17 @@ class OIMonitor:
             lambda t: self._collect_one(t, premiums.get(t['symbol'])),
             deadline=overall_deadline,
         )
+        # One bounded second pass, keeping time for position enrichment.
+        missing = [t for t in active_tickers
+                   if t['symbol'] not in collected and t['symbol'] in premiums]
+        if missing and overall_deadline - time.monotonic() > 150:
+            retry = self._run_concurrent(
+                missing, lambda t: self._collect_one(t, premiums[t['symbol']]),
+                deadline=min(overall_deadline - 120, time.monotonic() + 90))
+            collected.update(retry)
+            logger.info('补采恢复 %d/%d', len(retry), len(missing))
+        if not collected:
+            return {'message': f'⚠️ 扫描失败: 数据完整度: 0/{total}', 'all_metrics': []}
         # 按 24h 成交额降序还原顺序，保证报告内容与原实现一致、可复现
         all_metrics = [collected[t['symbol']] for t in active_tickers if t['symbol'] in collected]
 
@@ -670,7 +683,7 @@ class OIMonitor:
         msg = f"🛰️ **【{beijing_time.strftime('%H:%M')} 真实持仓扫描 (GHA版)】**\n"
         # 把数据完整度写进报告：以前报告残缺时你完全看不出来
         msg += f"📊 数据完整度: {len(all_metrics)}/{total}"
-        if total and len(all_metrics) < total * 0.9:
+        if total and len(all_metrics) < total:
             msg += " ⚠️ 部分交易对取数失败，榜单可能不完整"
         msg += "\n"
 
@@ -802,19 +815,12 @@ class OIMonitor:
         return chunks
 
     def send_telegram(self, text):
-        """发送 Telegram 消息：超长自动分片，失败记日志而不是静默吞掉。"""
-        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        for chunk in self._split_message(text):
-            try:
-                resp = requests.post(
-                    url,
-                    json={"chat_id": self.chat_id, "text": chunk, "parse_mode": "Markdown"},
-                    timeout=20,
-                )
-                if resp.status_code != 200:
-                    logger.error(f"Telegram 发送失败: {resp.status_code} {resp.text[:200]}")
-            except Exception as e:
-                logger.error(f"Telegram 发送异常: {e}")
+        if getattr(self, "channel", None) is not None:
+            return self.channel.accept(text)
+        for part in radar_digest.chunks(text.replace("**","").replace("`","")):
+            radar_digest.post(self, part)
+        if "扫描失败" in text or "负费率合约取数失败" in text:
+            raise RuntimeError("scan failed")
 
 # ==================== OI 持续升温追踪 ====================
 class WarmupTracker:
@@ -1092,6 +1098,21 @@ def main():
         mode = sys.argv[1] if len(sys.argv) > 1 else 'report'
         config = Config()
         monitor = OIMonitor(config.bot_token, config.chat_id)
+        try:
+            db = FirebaseManager(config.firebase_creds_json).db
+            monitor.channel = radar_digest.Channel(monitor, db)
+        except Exception as exc:
+            if mode == 'digest':
+                raise
+            logger.warning("摘要存储未就绪，回退直发 %s", type(exc).__name__)
+        if mode == 'digest':
+            monitor.channel.flush(radar_digest.now_bj())
+            return
+        if getattr(monitor, "channel", None):
+            try:
+                monitor.channel.flush(radar_digest.now_bj())
+            except Exception as exc:
+                logger.error("摘要补发失败，将重试 %s",type(exc).__name__)
 
         if mode == 'warmup':
             # ---- 幂等闸：当天已发过就跳过（2026-11-03 新增）----
@@ -1120,18 +1141,18 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[warmup] 幂等闸异常，本轮照跑: {type(e).__name__}: {e}")
 
-            # warmup 需要 Firebase 存快照；report 模式完全不碰 Firebase
+            # 升温历史和摘要分开保存。
             fb = FirebaseManager(config.firebase_creds_json)
             # 升温模式：轻扫 >$5M 池子，存快照并检测「OI 缓慢累积」
             # 检测后会只给候选币补算 LS 与一年低点分位（~40 次请求，不给全部 150 个）
             all_metrics = monitor.scan_light(threshold=5_000_000)
             if not all_metrics:
-                logger.error("轻量扫描失败，跳过本次升温检测")
+                monitor.send_telegram("⚠️ 扫描失败: 升温轻量扫描无可用数据")
                 return
             warmup_msg = WarmupTracker(fb.db).oi_sustained_growth_scan(all_metrics, monitor=monitor)
             if warmup_msg:
                 monitor.send_telegram(warmup_msg)
-                logger.info("OI 持续升温报告发送成功")
+                logger.info("OI 持续升温已入队或直发成功")
                 # 只有推送成功才记日期：推送抛异常就走不到这里 → 不记录 → 下一班能补发。
                 try:
                     if mark_warmup_sent:
@@ -1148,12 +1169,14 @@ def main():
             # 已经接近 workflow 的 20 分钟上限；再挂两个扫描会把主推送拖进 timeout。
             # 这里每次调用都单独 try，一个失败不影响另一个，更不影响主推送。
 
+            squeeze_failed = False
             # ③ 小市值爆空扫描（daidaibtc 2025-02-25）：首次命中才推
             try:
                 from squeeze_scan import run as run_squeeze
                 n = run_squeeze(monitor)
                 logger.info(f"[opps] 爆空扫描完成，首次命中 {n} 个")
             except Exception as e:
+                squeeze_failed = True
                 logger.error(f"[opps] 爆空扫描失败 {type(e).__name__}: {e}", exc_info=True)
 
             # ① 负费率持续性 + 低位（daidaibtc 2025-03-31）
@@ -1182,12 +1205,12 @@ def main():
                 else:
                     due = bj_now.hour >= 9 and last_sent != bj_day
 
-                notify = force or due
+                notify = due or (force and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch")
                 n = run_funding(monitor, notify=notify)
 
                 if notify:
                     ok = mark_digest_sent(bj_day)
-                    logger.info(f"[opps] 日报已发（{bj_day}），状态写入{'成功' if ok else '失败'}")
+                    logger.info(f"[opps] 日报已入队或直发（{bj_day}），状态写入{'成功' if ok else '失败'}")
                 else:
                     logger.info(
                         f"[opps] 不发日报：北京 {bj_now:%H:%M}，"
@@ -1199,6 +1222,9 @@ def main():
                 )
             except Exception as e:
                 logger.error(f"[opps] 负费率观察失败 {type(e).__name__}: {e}", exc_info=True)
+                raise
+            if squeeze_failed:
+                raise RuntimeError('squeeze scan or delivery failed')
             return
 
         # 报告模式：全指标扫描 >$10M 池子
@@ -1248,7 +1274,7 @@ def main():
 
         scan_result = monitor.scan_and_collect(threshold=10_000_000, ledger_state=ledger_state)
         monitor.send_telegram(scan_result['message'])
-        logger.info("OI 报告发送成功")
+        logger.info("OI 报告已入队或直发成功")
 
         # 只有推送成功才记时刻。推送抛异常时走不到这里 → 不记录 → 下一班能补推。
         try:
@@ -1274,8 +1300,7 @@ def main():
 
     except Exception as e:
         logger.error(f"执行出错: {e}", exc_info=True)
-        # 可选：发送错误日志到简单的 TG 通知
-        # requests.post(...) 
+        raise
 
 if __name__ == "__main__":
     main()

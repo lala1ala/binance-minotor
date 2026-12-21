@@ -287,9 +287,10 @@ def run(monitor, notify=False):
             # 把原文打进日志：报告只发 Telegram，出了问题否则无从对照
             logger.info("[funding] 日报原文:\n" + text)
             monitor.send_telegram(text)
-            logger.info("[funding] 日报已发送")
+            logger.info("[funding] 日报已入队或直发")
         except Exception as e:  # noqa: BLE001
             logger.error(f"[funding] 日报发送失败: {e}")
+            raise
 
     logger.info(f"[funding] 总耗时 {time.monotonic() - started:.1f}s")
     return len(rows)

@@ -1,0 +1,148 @@
+"""No live database, credentials, API or Telegram required."""
+import copy
+import importlib
+import sys
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+import radar_digest as rd
+
+
+class Store:
+    def __init__(self):
+        self.records = {}
+
+    def collection(self, key):
+        return self
+
+    def transaction(self):
+        return self
+
+    def update(self, ref, values):
+        ref.set(values, merge=True)
+
+    def document(self, key):
+        data = self.records.setdefault(key, {})
+        class Ref:
+            def get(self, **kwargs):
+                return types.SimpleNamespace(to_dict=lambda:copy.deepcopy(data))
+            def set(self, values, merge=False):
+                for k,v in values.items():
+                    if k=='events':
+                        data.setdefault(k,{}).update(v)
+                    else:
+                        data[k]=v
+        return Ref()
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.db = Store()
+        self.t = rd.datetime(2026,12,21,10,tzinfo=rd.BJ)
+        self.raw = '🟢 **【OI 温和累积】**\n• `TESTUSDT`: OI累计+4%'
+        self.http = Mock()
+        self.http.post.return_value.status_code=200
+        self.http.post.return_value.json.return_value={'ok':True}
+        admin = types.SimpleNamespace(credentials=Mock(),
+                    firestore=types.SimpleNamespace(transactional=lambda f:f))
+        modules = patch.dict(sys.modules, {'requests':self.http,'firebase_admin':admin,
+                            'tradfi_filter':Mock(), 'opps_writer':Mock()})
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.main = importlib.import_module('main')
+        self.monitor = self.main.OIMonitor('fake','channel')
+        self.c = rd.Channel(self.monitor,self.db)
+        self.monitor.channel=self.c
+
+    def put(self,text):
+        with patch.object(rd,'now_bj',return_value=self.t-rd.timedelta(minutes=5)):
+            self.monitor.send_telegram(text)
+
+    def test_midnight(self):
+        self.assertEqual(rd.end_at(self.t+rd.timedelta(hours=14)),self.t+rd.timedelta(days=1))
+        self.assertEqual(rd.end_at(self.t),self.t)
+        self.assertEqual(rd.end_at(self.t+rd.timedelta(seconds=1)),self.t+rd.timedelta(hours=12))
+
+    def test_coalesce(self):
+        self.put(self.raw)
+        self.put(self.raw)
+        self.c.flush(self.t-rd.timedelta(seconds=1))
+        self.http.post.assert_not_called()
+        self.c.flush(self.t)
+        self.c.flush(self.t+rd.timedelta(hours=2))
+        self.http.post.assert_called_once()
+        self.assertIn('2 行 · 1 个币',self.http.post.call_args.kwargs['json']['text'])
+
+    def test_retry_after_telegram_rejection(self):
+        self.put(self.raw)
+        self.http.post.return_value.json.return_value={'ok':False}
+        with self.assertRaises(RuntimeError):
+            self.c.flush(self.t)
+        self.http.post.return_value.json.return_value={'ok':True}
+        self.c.flush(self.t)
+        self.assertEqual(self.http.post.call_count,2)
+        self.assertTrue(self.c.ref(self.t).get().to_dict()['sent'])
+
+    def test_competing_job(self):
+        self.put(self.raw)
+        self.c.ref(self.t).set({'lease':self.t.timestamp()+600},merge=True)
+        self.c.flush(self.t)
+        self.http.post.assert_not_called()
+        self.c.flush(self.t+rd.timedelta(minutes=11))
+        self.http.post.assert_called_once()
+
+    def test_fallback(self):
+        with patch.object(self.c,'ref',side_effect=ConnectionError):
+            self.put(self.raw)
+        self.http.post.assert_called_once()
+
+    def test_urgent(self):
+        self.put('💥 **小市值爆空候选（首次命中）**\n• `TEST`: 3')
+        self.http.post.assert_called_once()
+
+    def test_bad_scan_not_success(self):
+        with self.assertRaises(RuntimeError):
+            self.put('⚠️ 扫描失败: 币安API连接错误')
+        self.http.post.assert_not_called()
+        self.c.flush(self.t)
+        self.assertIn('失败 1 次',self.http.post.call_args.kwargs['json']['text'])
+
+    def test_cross(self):
+        first=[dict(text='📈 2h OI 爆增榜\n• TESTUSDT: +2%',ts=1)]
+        second=[dict(text='☢️ 极端费率\n• TESTUSDT (负): -1%',ts=2)]
+        self.assertFalse(rd.summary(second)['symbols'])
+        self.assertEqual(rd.summary(second,first)['symbols'],['TEST'])
+        self.assertEqual(rd.summary(second,watch=['TEST'])['symbols'],['TEST'])
+
+    def test_retry_only_missing(self):
+        m=self.monitor
+        ticks=[dict(symbol=s,quoteVolume=2e7,lastPrice='5',priceChangePercent='1') for s in ['AAUSDT','BBUSDT']]
+        m.tradfi_exclusions=lambda:set()
+        m.request_with_retry=Mock(side_effect=[ticks,[dict(symbol=t['symbol'],lastFundingRate='0.01') for t in ticks]])
+        calls=[]
+        def fetch(s):
+            calls.append(s)
+            if s=='BBUSDT' and calls.count(s)==1:
+                return (0,0,0,1)
+            return (1,2,3,1.3)
+        m.get_real_oi_growth=fetch
+        m.enrich_positions=Mock(return_value={})
+        result=m.scan_and_collect()
+        self.assertEqual(calls.count('AAUSDT'),1)
+        self.assertEqual(calls.count('BBUSDT'),2)
+        self.assertIn('2/2', result['message'])
+        self.assertEqual(len(rd.parse(result['message'])),6)
+
+    def test_incomplete_oi(self):
+        self.monitor.request_with_retry=Mock(side_effect=[{'openInterest':1},[{'sumOpenInterest':2}]*3])
+        self.assertIsNone(self.monitor._collect_one({'symbol':'AAUSDT'}, {'lastFundingRate':1}))
+
+    def test_funding_failure(self):
+        mod=importlib.import_module('funding_lowzone')
+        with patch.object(mod,'scan',return_value=([],0)):
+            with self.assertRaises(RuntimeError):
+                mod.run(self.monitor,notify=True)
+
+    def test_chunks(self):
+        self.assertTrue(all(len(s.encode('utf-16-le'))<=7000 for s in rd.chunks('📡'*5100)))
