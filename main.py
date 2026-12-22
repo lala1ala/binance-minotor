@@ -224,7 +224,7 @@ class OIMonitor:
         # 全都失败
         return None
 
-    def get_real_oi_growth(self, symbol: str):
+    def get_real_oi_growth(self, symbol: str, *, include_ls=True):
         """返回 (当前OI, 2h变化%, 24h变化%, LS)。
 
         为什么同时要两个窗口（2026-09-13 用 41 天真实数据回测得出）:
@@ -266,13 +266,8 @@ class OIMonitor:
             oi_chg_2h = (oi_now - oi_2h_ago) / oi_2h_ago * 100
             oi_chg_1d = (oi_now - oi_24h_ago) / oi_24h_ago * 100
 
-            # LS Ratio（过去2小时）
-            ls_url = f"https://fapi.binance.com/futures/data/topLongShortPositionRatio?symbol={symbol}&period=2h&limit=1"
-            ls_resp = self.request_with_retry(ls_url)
-            if not isinstance(ls_resp, list) or not ls_resp:
-                return 0, 0, 0, 1.0
-            ls_ratio = float(ls_resp[0]['longShortRatio'])
-
+            # The main scan requests LS only after it knows which rows use it.
+            ls_ratio = self.get_ls_ratio(symbol) if include_ls else None
             return oi_now, oi_chg_2h, oi_chg_1d, ls_ratio
         except Exception as e:
             logger.error(f"Error fetching {symbol}: {e}")
@@ -434,7 +429,7 @@ class OIMonitor:
         """采集单个交易对的全部指标（供并发调用）。失败返回 None。"""
         s = ticker['symbol']
         try:
-            oi_val, oi_chg, oi_chg_1d, ls = self.get_real_oi_growth(s)
+            oi_val, oi_chg, oi_chg_1d, ls = self.get_real_oi_growth(s, include_ls=False)
             if oi_val <= 0 or not premium:
                 return None
             funding = float(premium['lastFundingRate']) * 100
@@ -486,7 +481,8 @@ class OIMonitor:
 
         deadline = deadline if deadline is not None else (time.monotonic() + self.SCAN_BUDGET_SECONDS)
         started = time.monotonic()
-        logger.info(f"并发采集 {total} 个交易对（并发度 {self.MAX_WORKERS}，预算 {self.SCAN_BUDGET_SECONDS}s）...")
+        budget = max(0, round(deadline - started))
+        logger.info(f"并发采集 {total} 个交易对（并发度 {self.MAX_WORKERS}，预算 {budget}s）...")
 
         pool = ThreadPoolExecutor(max_workers=self.MAX_WORKERS)
         try:
@@ -504,7 +500,7 @@ class OIMonitor:
                     logger.info(f"  进度 {done}/{total}，已成功 {len(results)}")
                 if time.monotonic() > deadline:
                     logger.warning(
-                        f"已达 {self.SCAN_BUDGET_SECONDS}s 预算，停止等待剩余 {total - done} 个交易对"
+                        f"已达 {budget}s 预算，停止等待剩余 {total - done} 个交易对"
                     )
                     break
         finally:
@@ -539,7 +535,8 @@ class OIMonitor:
         p_resp = self.request_with_retry("https://fapi.binance.com/fapi/v1/premiumIndex")
         
         if not t_resp or not isinstance(t_resp, list):
-            msg = f"⚠️ 扫描失败: 币安API连接错误 (已重试)\n(所有代理尝试均失败或IP仍受限)"
+            logger.error("主扫描无法获得有效的 24h ticker 列表")
+            msg = "⚠️ 扫描失败: 币安API连接错误 (24h ticker)"
             if isinstance(t_resp, dict): msg += f"\n`{str(t_resp)[:100]}...`"
             return {
                 "message": msg,
@@ -549,6 +546,7 @@ class OIMonitor:
             }
         
         if not p_resp or not isinstance(p_resp, list):
+             logger.error("主扫描无法获得有效的 premiumIndex 列表")
              return {
                 "message": f"⚠️ 扫描失败: 资金费率API连接错误",
                 "coins": {},
@@ -575,20 +573,21 @@ class OIMonitor:
         total = len(active_tickers)
 
         # 并发取数（原来是完全串行的 for 循环：约 600 次请求，最坏每次 55s，合计 4~5 小时）
-        # 整个「扫描 + 候选补位」共用一个总预算，避免两段 600s 叠加撞 20 分钟 timeout
+        # 先拿 OI，随后独立补采缺失项和候选币的 LS 与位置。
         overall_deadline = time.monotonic() + self.SCAN_BUDGET_SECONDS
         collected = self._run_concurrent(
             active_tickers,
             lambda t: self._collect_one(t, premiums.get(t['symbol'])),
             deadline=overall_deadline,
         )
-        # One bounded second pass, keeping time for position enrichment.
+        # Independent retry budget even when the first pass spent its full 600s.
+        # The report workflow allows 30 min. Leave enrichment its own 240s.
         missing = [t for t in active_tickers
                    if t['symbol'] not in collected and t['symbol'] in premiums]
-        if missing and overall_deadline - time.monotonic() > 150:
+        if missing:
             retry = self._run_concurrent(
                 missing, lambda t: self._collect_one(t, premiums[t['symbol']]),
-                deadline=min(overall_deadline - 120, time.monotonic() + 90))
+                deadline=time.monotonic() + 90)
             collected.update(retry)
             logger.info('补采恢复 %d/%d', len(retry), len(missing))
         if not collected:
@@ -603,10 +602,25 @@ class OIMonitor:
         # 实测会出现杠杆位 95~98% 的标的，与报告底部「杠杆位≥90% 不属于低位」自相矛盾。
         # 现在「低位」一词只归「低位区」（杠杆位 ≤25%）专用。
         # OI 判定已从 2h 改为 24h：回测显示 2h 脉冲单独看是负 alpha（详见 get_real_oi_growth）
-        accumulation = [d for d in all_metrics if -2 < d['price_chg'] < 5 and d['oi_chg_1d'] > 1.5 and d['ls'] > 1.2]
+        possible = [d for d in all_metrics if -2 < d['price_chg'] < 5 and d['oi_chg_1d'] > 1.5]
         top_oi = sorted(all_metrics, key=lambda x: x['oi_chg'], reverse=True)[:5]
         ext_neg = sorted([d for d in all_metrics if d['funding'] < 0], key=lambda x: x['funding'])[:3]
         ext_pos = sorted([d for d in all_metrics if d['funding'] > 0], key=lambda x: x['funding'], reverse=True)[:3]
+
+        # LS is used only by these three boards. Missing LS must not erase OI,
+        # qualify a row for the large-holder board, or appear as a neutral ratio.
+        needs_ls = {d['symbol']: d for d in top_oi + ext_neg + ext_pos + possible}
+        ratios = self._run_concurrent(
+            list(needs_ls.values()), lambda d: self.get_ls_ratio(d['symbol']),
+            deadline=time.monotonic() + 120)
+        for sym, row in needs_ls.items():
+            row['ls'] = ratios.get(sym)
+        missing_ls = len(needs_ls) - len(ratios)
+        logger.info("大户多空比 取到 %d/%d，主扫描 OI 样本 %d", len(ratios), len(needs_ls), len(all_metrics))
+        accumulation = [d for d in possible if d['ls'] is not None and d['ls'] > 1.2]
+
+        def ls_text(row):
+            return f"LS:{row['ls']:.2f}" if row['ls'] is not None else 'LS:缺失'
 
         # ---- 两个位置：只给候选币补算，避免 ~300 次额外请求 ----
         # 候选池 = 横盘+大户多 + OI爆增 + 「OI 24h 累积且价格平静」的形状
@@ -679,10 +693,12 @@ class OIMonitor:
                          if d.get('oi_pos') is not None and d['oi_pos'] >= 0.90]
 
         # 构造报告文本
-        beijing_time = datetime.utcnow() + timedelta(hours=8)
+        beijing_time = radar_digest.now_bj()
         msg = f"🛰️ **【{beijing_time.strftime('%H:%M')} 真实持仓扫描 (GHA版)】**\n"
         # 把数据完整度写进报告：以前报告残缺时你完全看不出来
         msg += f"📊 数据完整度: {len(all_metrics)}/{total}"
+        if missing_ls:
+            msg += f" · LS缺失 {missing_ls} 个"
         if total and len(all_metrics) < total:
             msg += " ⚠️ 部分交易对取数失败，榜单可能不完整"
         msg += "\n"
@@ -713,19 +729,19 @@ class OIMonitor:
         for d in accumulation:
             msg += (f"• `{d['symbol']}`: "
                     + _join(pos_tag(d), f"OI:24h {d['oi_chg_1d']:+.1f}%",
-                            f"LS:{d['ls']:.2f}") + "\n")
+                            ls_text(d)) + "\n")
 
         msg += "\n📈 **2h OI 爆增榜**（脉冲，不是累积；回测显示单独看是负 alpha）\n"
         for d in top_oi:
             msg += (f"• `{d['symbol']}`: "
                     + _join(pos_tag(d), f"OI:+{d['oi_chg']:.1f}%",
-                            f"LS:{d['ls']:.2f}") + "\n")
+                            ls_text(d)) + "\n")
 
         msg += "\n☢️ **极端费率**\n"
         for d in ext_neg:
-            msg += f"• `{d['symbol']}` (负): `{d['funding']:.3f}%` | LS:{d['ls']:.2f}\n"
+            msg += f"• `{d['symbol']}` (负): `{d['funding']:.3f}%` | {ls_text(d)}\n"
         for d in ext_pos:
-            msg += f"• `{d['symbol']}` (正): `{d['funding']:.3f}%` | LS:{d['ls']:.2f}\n"
+            msg += f"• `{d['symbol']}` (正): `{d['funding']:.3f}%` | {ls_text(d)}\n"
 
         # 覆盖提示：以前的报告完全不体现"推荐得对不对位"，容易被追高
         if top_oi:

@@ -35,36 +35,3 @@ jobs:
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
           RADAR_WATCH: ${{ vars.RADAR_WATCH }}
         run: python main.py digest
-      - name: Deliver the missing December 22 morning details once
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'fix(digest) retain all reported symbols and deliver missing morning details'
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
-        run: |
-          python - <<'PY'
-          import radar_digest as rd
-          from main import Config, FirebaseManager, OIMonitor
-          cfg = Config()
-          chan = rd.Channel(OIMonitor(cfg.bot_token,cfg.chat_id), FirebaseManager(cfg.firebase_creds_json).db)
-          end = rd.datetime(2026,12,22,10,tzinfo=rd.BJ)
-          doc = chan.ref(end).get().to_dict() or {}
-          if not doc.get('sent'):
-              raise RuntimeError('No completed morning delivery')
-          stats = rd.summary(doc['events'].values())
-          if (stats['total'],stats['count']) != (12,11) or 'TAC' not in stats['symbols']:
-              raise RuntimeError('Different window or unexpected contents')
-          msg = rd.format_summary(end,stats).replace('早报 ·','早报补充明细 ·',1)
-          if rd.units(msg)>3800 or rd.FOLD in msg:
-              raise RuntimeError('Expected one plain text message')
-          receipt = chan.ref(end).collection('supplements').document('details_v1')
-          if receipt.get().exists:
-              print('Already claimed; no repeat')
-          else:
-              receipt.create({'started':rd.now_bj().timestamp()})
-              mid = rd.post(chan.monitor,msg)
-              if not mid:
-                  raise RuntimeError('Missing delivery receipt')
-              receipt.update({'message_id':mid,'sent':True})
-              print('Telegram acknowledged message',mid,'rows',stats['total'],'symbols',stats['count'])
-          PY

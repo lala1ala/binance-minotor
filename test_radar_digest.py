@@ -121,12 +121,14 @@ class Tests(unittest.TestCase):
         m.tradfi_exclusions=lambda:set()
         m.request_with_retry=Mock(side_effect=[ticks,[dict(symbol=t['symbol'],lastFundingRate='0.01') for t in ticks]])
         calls=[]
-        def fetch(s):
+        def fetch(s, *, include_ls):
+            self.assertFalse(include_ls)
             calls.append(s)
             if s=='BBUSDT' and calls.count(s)==1:
                 return (0,0,0,1)
             return (1,2,3,1.3)
         m.get_real_oi_growth=fetch
+        m.get_ls_ratio=Mock(return_value=1.3)
         m.enrich_positions=Mock(return_value={})
         result=m.scan_and_collect()
         self.assertEqual(calls.count('AAUSDT'),1)
@@ -179,3 +181,30 @@ class Tests(unittest.TestCase):
         msg=rd.format_summary(self.t,s)
         self.assertIn('TEST',msg)
         self.assertIn('缺 73',msg)
+
+    def test_no_ls_keeps_oi_and_filters_large_holder_board(self):
+        m=self.monitor
+        ticks=[dict(symbol=f'T{i}USDT',quoteVolume=2e7,lastPrice='5',priceChangePercent='1') for i in range(12)]
+        m.tradfi_exclusions=lambda:set()
+        m.request_with_retry=Mock(side_effect=[ticks,[dict(symbol=t['symbol'],lastFundingRate='0') for t in ticks]])
+        m.get_real_oi_growth=Mock(return_value=(1,2,1,None))
+        m.get_ls_ratio=Mock(return_value=None)
+        m.enrich_positions=Mock(return_value={})
+        result=m.scan_and_collect()
+        self.assertEqual(m.get_ls_ratio.call_count,5)
+        self.assertEqual(len(result['all_metrics']),12)
+        self.assertIn('LS缺失 5',result['message'])
+        self.assertIn('LS:缺失',result['message'])
+        self.assertEqual({r[1] for r in rd.parse(result['message'])},{'2h OI'})
+        self.assertIn('LS缺失 5',rd.summary([dict(text=result['message'],ts=1)])['quality'][0])
+
+    def test_retry_has_separate_budget(self):
+        m=self.monitor
+        m.SCAN_BUDGET_SECONDS=1
+        ticks=[dict(symbol='TESTUSDT',quoteVolume=2e7,lastPrice='5',priceChangePercent='1')]
+        m.tradfi_exclusions=lambda:set()
+        m.request_with_retry=Mock(side_effect=[ticks,[dict(symbol='TESTUSDT',lastFundingRate='0')]])
+        m._run_concurrent=Mock(return_value={})
+        result=m.scan_and_collect()
+        self.assertEqual(m._run_concurrent.call_count,2)
+        self.assertIn('扫描失败',result['message'])
