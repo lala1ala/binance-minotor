@@ -14,6 +14,7 @@ from firebase_admin import credentials
 from firebase_admin import firestore
 import tradfi_filter
 import radar_digest
+from warmup_check import usable
 
 # 配置日志
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -451,15 +452,15 @@ class OIMonitor:
         """轻量采集单个交易对（升温模式：只要 OI + 价格 + 费率）。"""
         s = ticker['symbol']
         try:
+            oi = self.get_light_oi(s)
+            price = float(ticker['lastPrice'])
+            if not usable({'oi':oi, 'price':price}):
+                return None
             return {
-                "symbol": s,
-                "price": float(ticker['lastPrice']),
+                "symbol": s, "price": price, "oi_value": oi,
                 "price_chg": float(ticker['priceChangePercent']),
-                "oi_value": self.get_light_oi(s),
-                "oi_chg": 0,
-                "oi_chg_1d": 0,
-                "ls": 1.0,
-                "funding": float(premium['lastFundingRate']) * 100 if premium else 0,
+                "oi_chg": 0, "oi_chg_1d": 0, "ls": None,
+                "funding": float(premium['lastFundingRate']) * 100 if premium else None,
             }
         except Exception as e:
             logger.error(f"轻量采集 {s} 失败: {e}")
@@ -520,6 +521,17 @@ class OIMonitor:
             self._tradfi_excl = tradfi_filter.excluded_symbols(self.request_with_retry)
         return self._tradfi_excl
 
+    def market_list(self, endpoint, timeout=None):
+        url = "https://fapi.binance.com/fapi/v1/" + endpoint
+        for attempt in range(2):
+            result = self.request_with_retry(url, timeout=timeout)
+            if isinstance(result, list) and result and all(isinstance(r, dict) and r.get('symbol') for r in result):
+                return result
+            if not attempt:
+                logger.warning("Invalid %s response, retrying after 10s", endpoint)
+                time.sleep(10)
+        return None
+
     def scan_and_collect(self, threshold: float = 10_000_000, ledger_state=None) -> Dict:
         """扫描市场并返回结构化数据和报告文本
 
@@ -531,8 +543,8 @@ class OIMonitor:
         """
         logger.info("开始币安OI扫描...")
         # 获取Ticker和Funding
-        t_resp = self.request_with_retry("https://fapi.binance.com/fapi/v1/ticker/24hr")
-        p_resp = self.request_with_retry("https://fapi.binance.com/fapi/v1/premiumIndex")
+        t_resp = self.market_list("ticker/24hr")
+        p_resp = self.market_list("premiumIndex") if t_resp else None
         
         if not t_resp or not isinstance(t_resp, list):
             logger.error("主扫描无法获得有效的 24h ticker 列表")
@@ -786,8 +798,8 @@ class OIMonitor:
     def scan_light(self, threshold: float = 5_000_000) -> List[Dict]:
         """轻量扫描：只取 OI + 价格 + 费率（不取CVD/多空比），用于每日升温快照"""
         logger.info("开始轻量 OI 扫描（升温模式）...")
-        t_resp = self.request_with_retry("https://fapi.binance.com/fapi/v1/ticker/24hr", timeout=20)
-        p_resp = self.request_with_retry("https://fapi.binance.com/fapi/v1/premiumIndex", timeout=15)
+        t_resp = self.market_list("ticker/24hr", timeout=20)
+        p_resp = self.request_with_retry("https://fapi.binance.com/fapi/v1/premiumIndex", timeout=15) if t_resp else None
 
         if not t_resp or not isinstance(t_resp, list):
             logger.error("轻量扫描失败：ticker API 错误")
@@ -812,7 +824,8 @@ class OIMonitor:
         )
         all_metrics = [collected[t['symbol']] for t in active_tickers if t['symbol'] in collected]
 
-        logger.info(f"轻量扫描完成，共 {len(all_metrics)}/{len(active_tickers)} 个币")
+        self.warmup_expected = len(active_tickers)
+        logger.info(f"轻量扫描有效价格和OI {len(all_metrics)}/{len(active_tickers)} 个币")
         return all_metrics
 
     def _split_message(self, text: str) -> List[str]:
@@ -856,8 +869,7 @@ class WarmupTracker:
          · 风险标记（FOMO 追高 / 背离）→ **要**（有信息价值）
          · 超跌 → **降级**（用户：超跌不一定会涨）
 
-    单独看「OI 涨 + 价格跌」是分不出多空的：可能是多头逢跌吸筹，也可能是空头在加仓。
-    所以对这类候选额外取一次大户多空持仓比（LS）来定性。
+    多空比只作背景信息，不能确认资金方向。
     """
 
     COLLECTION = 'oi_warmup_tracker'
@@ -873,31 +885,29 @@ class WarmupTracker:
         self.db = db
         self.doc_ref = self.db.collection(self.COLLECTION).document(self.DOC_ID)
 
-    def store_daily_snapshot(self, all_metrics: List[Dict]) -> None:
+    def store_daily_snapshot(self, all_metrics: List[Dict], expected=None) -> None:
         """存储当天所有币种快照，按天聚合（保留最后一次），仅保留最近 MAX_DAYS 天"""
         if not all_metrics:
             return
 
-        date_str = (datetime.utcnow() + timedelta(hours=8)).strftime('%Y-%m-%d')
-        day_data = {
-            m['symbol']: {
-                "oi": m.get('oi_value', 0),
-                "price": m.get('price', 0),
-                "fr": m.get('funding', 0),
-            }
-            for m in all_metrics
-        }
-
-        doc = self.doc_ref.get()
-        snapshots = doc.to_dict().get('snapshots', []) if doc.exists else []
-
-        # 当天已存在则覆盖（保留最后一次），否则追加
-        for s in snapshots:
-            if s.get('date') == date_str:
-                s['data'] = day_data
+        captured = radar_digest.now_bj()
+        date_str = captured.date().isoformat()
+        day_data = {m['symbol']: {'oi':m['oi_value'], 'price':m['price'], 'fr':m.get('funding')}
+                    for m in all_metrics if usable({'oi':m.get('oi_value'), 'price':m.get('price')})}
+        if not day_data:
+            raise ValueError('no valid OI/price observations')
+        snapshots = self.get_history()
+        new = dict(date=date_str, data=day_data, expected=expected or len(all_metrics),
+                   captured=captured.timestamp())
+        for i, previous in enumerate(snapshots):
+            if previous['date'] == date_str:
+                if sum(usable(v) for v in previous['data'].values()) > len(day_data):
+                    logger.warning("More complete snapshot already saved for %s",date_str)
+                    return
+                snapshots[i] = new
                 break
         else:
-            snapshots.append({"date": date_str, "data": day_data})
+            snapshots.append(new)
 
         # 按日期排序，仅保留最近MAX_DAYS天
         snapshots.sort(key=lambda x: x.get('date', ''))
@@ -928,14 +938,17 @@ class WarmupTracker:
         results = []
 
         for symbol in latest_data:
-            oi_series, price_series, fr_series = [], [], []
+            if not usable(latest_data[symbol]):
+                continue
+            oi_series, price_series, fr_series, dates = [], [], [], []
 
             for s in recent:
                 d = s.get('data', {})
-                if symbol in d:
+                if usable(d.get(symbol)):
+                    dates.append(datetime.fromisoformat(s['date']).date())
                     oi_series.append(d[symbol].get('oi', 0) or 0)
                     price_series.append(d[symbol].get('price', 0) or 0)
-                    fr_series.append(d[symbol].get('fr', 0) or 0)
+                    fr_series.append(d[symbol].get('fr'))
 
             if len(oi_series) < self.MIN_DAYS or len(price_series) < self.MIN_DAYS:
                 continue
@@ -948,7 +961,9 @@ class WarmupTracker:
             if oi_change < self.MIN_OI_GROWTH:
                 continue
 
-            up_days = sum(1 for i in range(1, len(oi_series)) if oi_series[i] > oi_series[i - 1])
+            up_days = sum(1 for i in range(1, len(oi_series))
+                          if dates[i] - dates[i-1] == timedelta(days=1)
+                          and oi_series[i] > oi_series[i-1])
             if up_days < 2:
                 continue
 
@@ -978,7 +993,7 @@ class WarmupTracker:
             results.append({
                 "symbol": symbol,
                 "up_days": up_days,
-                "total_days": len(recent),
+                "total_days": len(dates),
                 "oi_change": oi_change,
                 "price_chg": price_chg,
                 "price_range": calm,
@@ -1003,42 +1018,37 @@ class WarmupTracker:
         return results
 
     def enrich_candidates(self, monitor, results: List[Dict]) -> List[Dict]:
-        """给候选补三个关键字段：OI 存量分位 + 一年低点分位 + 大户多空比（LS）。
-
-        - **OI 存量分位**：回测里唯一真正管用的一维（见 OIMonitor.get_oi_position）。
-        - **一年分位**：判断"便不便宜"，这是整套系统原先完全缺失的一维。
-        - **LS**：只对「OI 增 + 价格跌」的候选取，用来区分多头吸筹还是空头加仓。
-          不给全部候选取，是为把请求量从 ~450 压到 ~90。
-        """
+        """补充分位。缺少分位的候选保留在原组，不能归为低位。"""
         if not results:
             return results
-        top = results[:self.MAX_ENRICH]
-
+        # Optional metadata cannot hold up the daily signal. Bound its own stage.
+        top = sorted(results, key=lambda r:r['kind'] not in ('mild','diverge'))[:self.MAX_ENRICH]
+        try:
+            positions = monitor.enrich_positions(
+                [r['symbol'] for r in top], deadline=time.monotonic() + 150)
+        except Exception as exc:
+            logger.warning('Optional positions unavailable: %s',type(exc).__name__)
+            positions = {}
         for r in top:
-            sym = r['symbol']
-            oip = monitor.get_oi_position(sym)
+            pair = positions.get(r['symbol'], {})
+            oip, yp = pair.get('oip'), pair.get('yp')
             if oip:
-                r['oi_pos'] = oip['pos']
-                r['oi_low'] = oip['low']
-                r['oi_high'] = oip['high']
-                r['is_oi_low'] = oip['is_low']
-            yp = monitor.get_year_position(sym)
+                r.update(oi_pos=oip['pos'], oi_low=oip['low'], oi_high=oip['high'],
+                         is_oi_low=oip['is_low'])
             if yp:
-                r['year_pos'] = yp['pos']
-                r['year_dd'] = yp['dd']
-                r['is_cheap'] = yp['is_cheap']
-            if r['kind'] == 'diverge':
-                ls = monitor.get_ls_ratio(sym)
-                r['ls'] = ls
-                if ls is None:
-                    r['direction'] = "方向未知"
-                elif ls >= 1.0 and r['funding'] >= 0:
-                    r['direction'] = f"多头吸筹(LS {ls:.2f})"
-                else:
-                    r['direction'] = f"⚠️空头加仓(LS {ls:.2f})"
-
-        # 重分类：杠杆位低 + 价格平静 + OI 累积 = 用户最要的「底部启动」。
-        # 闸门用杠杆位（已验证），不用价位的理由见 report() 里的注释。
+                r.update(year_pos=yp['pos'], year_dd=yp['dd'], is_cheap=yp['is_cheap'])
+        # A position ratio alone cannot label trades as accumulation or shorting.
+        falling = [r for r in top if r['kind']=='diverge'][:6]
+        if falling:
+            try:
+                ratios = monitor._run_concurrent(
+                    falling, lambda r: monitor.get_ls_ratio(r['symbol']),
+                    deadline=time.monotonic()+45)
+                for r in falling:
+                    if r['symbol'] in ratios:
+                        r['direction'] = f"LS {ratios[r['symbol']]:.2f}"
+            except Exception as exc:
+                logger.warning("Optional LS unavailable: %s", type(exc).__name__)
         for r in results:
             if (r['is_oi_low'] and r['kind'] in ('mild', 'diverge')
                     and abs(r['price_chg']) <= self.FLAT_PRICE_PCT):
@@ -1069,7 +1079,7 @@ class WarmupTracker:
         def line(r, extra=""):
             return "• `{}`: ".format(r['symbol']) + _join(
                 pos_str(r),
-                f"OI累计{r['oi_change']:+.1f}%",
+                f"OI累计{r['oi_change']:+.1f}%（{r['total_days']}次观测）",
                 f"价{r['price_chg']:+.1f}%",
                 f"振幅{r['price_range']:.1f}%",
                 extra,
@@ -1099,7 +1109,7 @@ class WarmupTracker:
 
     def oi_sustained_growth_scan(self, all_metrics: List[Dict], monitor=None) -> str:
         """存储每日快照 → 检测 OI 缓慢累积 → 补 OI分位/一年分位/LS → 生成消息片段"""
-        self.store_daily_snapshot(all_metrics)
+        self.store_daily_snapshot(all_metrics, getattr(monitor, "warmup_expected", None))
         snapshots = self.get_history()
         results = self.detect_oi_sustained_growth(snapshots)
         if not results:
@@ -1122,7 +1132,7 @@ def main():
                 raise
             logger.warning("摘要存储未就绪，回退直发 %s", type(exc).__name__)
         if mode == 'digest':
-            monitor.channel.flush(radar_digest.now_bj())
+            monitor.channel.flush(radar_digest.now_bj(), scheduled=True)
             return
         if getattr(monitor, "channel", None):
             try:

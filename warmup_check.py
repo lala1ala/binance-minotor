@@ -49,3 +49,30 @@ def audit(snapshots, detect):
                  legacy=len(old), mild=len(mild), overlap=len(mild & sample),
                  wide=sum(item['kind']=='mild' and item['price_range']>5 for item in old))
     return stats
+
+
+def observation(snapshots, end):
+    """A separate diagnostic. Never infer an exit, or a day of growth across a gap."""
+    target = next((s for s in snapshots if s['date'] == end.date().isoformat()), None)
+    if target is None or target.get('captured', 0) > end.timestamp():
+        return '⚪ 多日升温 · 截止时缺当日快照，无法判定。'
+    stats, names = compare(snapshots, end.date())
+    n = stats['valid5'][-1]
+    universe = target.get('expected') or stats['last5_sizes'][-1]
+    lines = [f"🔎 近3个自然日 · 观察用｜今日有效 {n}/{universe}"]
+    if not stats['observed3']:
+        return '\n'.join(lines+['三天没有共同有效样本，无法判定。'])
+    lines.append(f"三日齐全 {stats['observed3']} → OI逐日增 {stats['rising']} → 价涨(0,5%] {stats['gentle']} → 振幅≤5% {len(names)}")
+    if n < universe:
+        lines.append(f"⚠️ 今日缺 {universe-n} 个有效样本，仅看已覆盖部分。")
+    days = calendar(snapshots, end.date(), 4)
+    def is_start(sym):
+        return usable(days[0].get(sym)) and days[0][sym]['oi'] >= days[1][sym]['oi']
+    for sym in sorted(names, key=lambda s:(not is_start(s), s)):
+        start, last = days[1][sym], days[3][sym]
+        label = ('起点未知' if not usable(days[0].get(sym)) else
+                 '第3个观测日' if is_start(sym) else '延续')
+        change = (last['oi']/start['oi']-1)*100
+        price = (last['price']/start['price']-1)*100
+        lines.append(f"• {sym} {label}｜OI {change:+.1f}%｜价 {price:+.1f}%｜名义约 ${last['oi']*last['price']/1e6:.2f}M")
+    return '\n'.join(lines)

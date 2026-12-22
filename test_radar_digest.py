@@ -19,6 +19,9 @@ class Store:
     def transaction(self):
         return self
 
+    def set(self, ref, values, merge=False):
+        ref.set(values, merge=merge)
+
     def update(self, ref, values):
         ref.set(values, merge=True)
 
@@ -208,3 +211,44 @@ class Tests(unittest.TestCase):
         result=m.scan_and_collect()
         self.assertEqual(m._run_concurrent.call_count,2)
         self.assertIn('扫描失败',result['message'])
+
+    def test_unavailable_light_oi_not_a_success(self):
+        self.monitor.get_light_oi=Mock(return_value=0)
+        self.assertIsNone(self.monitor._light_one(dict(symbol='AAUSDT',lastPrice='2',priceChangePercent='0'),None))
+
+    def test_market_entry_recovers(self):
+        ticker = [{'symbol':'AAUSDT'}]
+        self.monitor.request_with_retry = Mock(side_effect=[None,ticker])
+        with patch.object(self.main.time,'sleep'):
+            self.assertEqual(self.monitor.market_list('ticker/24hr'),ticker)
+        self.assertEqual(self.monitor.request_with_retry.call_count,2)
+
+    def test_optional_enrichment_cannot_block(self):
+        from test_warmup import history
+        tracker = self.main.WarmupTracker(self.db)
+        self.monitor.enrich_positions=Mock(side_effect=TimeoutError)
+        found=tracker.detect_oi_sustained_growth(history())
+        self.assertEqual(1,len(found))
+        data=tracker.enrich_candidates(self.monitor,found)
+        self.assertIn('X',tracker.format_oi_sustained_growth_message(data))
+        self.assertIsNone(data[0]['oi_pos'])
+
+    def test_calendar_data_without_completed_enrichment(self):
+        from test_warmup import history
+        self.db.document('daily_snapshots').set({'snapshots':history()})
+        end=rd.datetime(2026,12,5,22,tzinfo=rd.BJ)
+        self.c.flush(end,scheduled=True)
+        self.c.flush(end,scheduled=True)
+        self.http.post.assert_called_once()
+        msg=self.http.post.call_args.kwargs['json']['text']
+        self.assertIn('三日齐全 1',msg)
+        self.assertIn('主扫描 未收到',msg)
+
+    def test_grouped_report(self):
+        rows = '📈 2h OI 爆增榜\n• TESTUSDT: +9%\n• SECONDUSDT: +6%\n☢️ 极端费率\n• TESTUSDT (正): 0.123%'
+        stats = rd.summary([dict(text=rows,ts=1)])
+        msg = rd.format_summary(self.t, stats)
+        self.assertEqual(msg.count('OI 增幅榜'),1)
+        self.assertEqual(msg.count('TESTUSDT'),2)
+        self.assertEqual(msg.count('00:00'),0)
+        self.assertEqual(msg.count('08:00'),2)

@@ -40,3 +40,16 @@ class Timeline(unittest.TestCase):
         a,active=compare(rows,date(2026,12,5))
         self.assertEqual(a['top3of5'],0)
         self.assertEqual(active,{'X'})
+
+    def test_genuine_third_day(self):
+        from warmup_check import observation
+        from datetime import datetime,timezone
+        rows=history()
+        rows[1]['data']['X']['oi']=105
+        rows[-1]['expected']=2
+        end=datetime(2026,12,5,22,tzinfo=timezone.utc)
+        text=observation(rows,end)
+        self.assertIn('第3个观测日',text)
+        self.assertIn('今日有效 1/2',text)
+        rows[-1]['captured']=end.timestamp()+1
+        self.assertIn('无法判定',observation(rows,end))

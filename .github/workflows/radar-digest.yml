@@ -37,15 +37,3 @@ jobs:
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
           RADAR_WATCH: ${{ vars.RADAR_WATCH }}
         run: python main.py digest
-      - name: Compare observation coverage without sending alerts
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(warmup) compare historical coverage without changing alerts'
-        env:
-          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
-        run: |
-          python - <<'PY'
-          import json, os
-          from main import FirebaseManager, WarmupTracker
-          from warmup_check import audit
-          tracker = WarmupTracker(FirebaseManager(os.environ['FIREBASE_CREDENTIALS']).db)
-          print('Coverage audit', json.dumps(audit(tracker.get_history(), tracker.detect_oi_sustained_growth)))
-          PY
