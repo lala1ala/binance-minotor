@@ -47,44 +47,105 @@ def summary(events, previous=(), watch=()):
             prior[s].add(b)
     groups = defaultdict(list)
     quality, failures, total = [], 0, 0
+    warnings = []
+    funding_seen = False
     for event in sorted(events, key=lambda e:e['ts']):
         text = event['text']
         tm = datetime.fromtimestamp(event['ts'],BJ).strftime('%H:%M')
         if '扫描失败' in text or '负费率合约取数失败' in text:
             failures += 1
+            cause = next((label for label in ('资金费率API','币安API','升温','负费率合约') if label in text), '扫描')
+            warnings.append(f'{tm} {cause}失败')
+        if '负费率低位 · 每日观察' in text:
+            funding_seen = True
         m = re.search(r'数据完整度[:：]\s*(\d+/\d+)', text)
         if m:
-            quality.append(tm+' '+m[1])
+            got, expected = map(int, m[1].split('/'))
+            note = f'（缺 {expected-got}）' if got < expected else ''
+            ls = re.search(r'LS缺失 (\d+)', text)
+            if ls:
+                note += ' LS缺失 '+ls[1]
+            quality.append(tm+' '+m[1]+note)
         for s,b,new,detail in parse(text):
             groups[s].append((b,new,detail,tm))
             total += 1
-    focus = []
+    focus, other = [], []
     for symbol, entries in groups.items():
         now = dict.fromkeys(e[0] for e in entries)
         added = set(now) - prior[symbol]
         cross = added and len(prior[symbol] | set(now)) > 1
         fresh = any(e[1] for e in entries)
         warm = bool({'温和累积','底部启动'} & set(now))
-        if not (symbol in watch or cross or fresh or warm):
-            continue
-        labels = sorted(prior[symbol]-set(now))+list(now)
+        labels = list(now)
+        earlier = sorted(prior[symbol]-set(now))
         prefix = '自选 ' if symbol in watch else '新 ' if fresh else ''
         line = f"• {prefix}{symbol}　"+' / '.join(labels)
-        selected = next((e for e in reversed(entries) if e[0] in ('温和累积','底部启动')), entries[-1])
-        if selected[2]:
-            line += f"\n   {selected[3]} {selected[0]}　{selected[2]}"
-        focus.append((symbol not in watch, not warm, not fresh, symbol, line))
-    return dict(total=total, count=len(groups), symbols=[x[3] for x in sorted(focus)],
-                lines=[x[4] for x in sorted(focus)], quality=quality, failures=failures)
+        if earlier:
+            line += "（早报 " + " / ".join(earlier) + "）"
+        # Preserve every observation, including multiple times on one board.
+        for board, _, detail, tm in entries:
+            line += f"\n   {tm} {board}　{detail}"
+        if symbol in watch or cross or fresh or warm:
+            focus.append((symbol not in watch, not warm, not fresh, symbol, line))
+        else:
+            other.append((symbol,line))
+    focus.sort()
+    return dict(total=total, count=len(groups), symbols=[x[3] for x in focus],
+                lines=[x[4] for x in focus], quality=quality, failures=failures,
+                warnings=warnings, funding_seen=funding_seen, other=other)
+
+
+FOLD = '📂 全部明细（点开查看）'
+
 
 def format_summary(end, stats):
     name = '早报' if end.hour == 10 else '晚报'
     header = [f"📡 Radar {end:%m-%d} {name} · 北京时间 {end:%H:%M} 截止",
-              f"可见 {stats['total']} 行 · {stats['count']} 个币 · 重点 {len(stats['symbols'])} 项",
-              '主扫描 '+('，'.join(stats['quality']) or '未收到')+f" · 失败 {stats['failures']} 次",
-              '按当日榜名合并，未见不代表退出。']
-    lines = stats['lines'] or ['本时段无符合首页规则的可见记录。']
+              f"收录 {stats['total']} 行 · {stats['count']} 个币 · 重点 {len(stats['symbols'])} 项",
+              '主扫描 '+('，'.join(stats['quality']) or '未收到')+f" · 失败 {stats['failures']} 次"]
+    if stats['warnings']:
+        header.append('⚠️ '+'，'.join(stats['warnings']))
+    if not stats['quality'] or stats['failures'] or any('缺' in q for q in stats['quality']):
+        header.append('⚠️ 数据不全，未列出不代表没有信号。')
+    if end.hour == 10 and not stats['funding_seen']:
+        header.append('负费率日报未入本期，晚到记录归入下一期。')
+    other = stats['other']
+    if stats['total'] <= 20:
+        lines = list(stats['lines'])
+        if other:
+            lines += ['', f'其他上榜 · {len(other)} 个币'] + [s for _,s in other]
+        if not lines:
+            lines = ['本期没有收到可列出的币种记录。']
+    else:
+        # Each name stays visible, even when per-observation details are folded.
+        lines = [s for s in stats['lines'][:5]]
+        if len(stats['symbols']) > 5:
+            lines.append('其余重点　'+' · '.join(stats['symbols'][5:]))
+        if other:
+            lines.append('其他上榜　'+' · '.join(s for s,_ in other))
+        detail = stats['lines'][5:] + [s for _,s in other]
+        if detail:
+            lines += ['', FOLD] + detail
     return '\n'.join(header+['']+lines)
+
+
+def units(text):
+    return len(text.encode('utf-16-le')) // 2
+
+
+def parts_for(text):
+    if '\n'+FOLD+'\n' not in text:
+        return list(chunks(text))
+    intro, body = text.split('\n'+FOLD+'\n',1)
+    result = list(chunks(intro))
+    for block in chunks(body, 3250):
+        section = FOLD+'\n'+block
+        if len(result) == 1 and units(result[-1]+'\n'+section) <= 3800:
+            result[-1] += '\n'+section
+        else:
+            result.append(section)
+    return result
+
 
 def chunks(text, limit=3500):
     buf = ''
@@ -102,14 +163,22 @@ def chunks(text, limit=3500):
 def post(monitor, text):
     import requests
     try:
-        response = requests.post(
-            f'https://api.telegram.org/bot{monitor.bot_token}/sendMessage',
-            json={'chat_id':monitor.chat_id,'text':text}, timeout=20)
+        url = f'https://api.telegram.org/bot{monitor.bot_token}/sendMessage'
+        payload = {'chat_id':monitor.chat_id, 'text':text}
+        if FOLD+'\n' in text:
+            start = text.index(FOLD+'\n') + len(FOLD)+1
+            payload['entities'] = [{'type':'expandable_blockquote',
+                'offset':units(text[:start]), 'length':units(text[start:])}]
+        response = requests.post(url, json=payload, timeout=20)
+        if response.status_code == 400 and 'entities' in payload:
+            response = requests.post(url, json={'chat_id':monitor.chat_id,
+                'text':text.replace(FOLD,'📂 全部明细')}, timeout=20)
         ok = response.status_code == 200 and response.json().get('ok') is True
     except Exception:
         raise RuntimeError('Telegram delivery not confirmed') from None
     if not ok:
         raise RuntimeError('Telegram rejected message')
+    return response.json().get('result',{}).get('message_id')
 
 def now_bj():
     return datetime.now(BJ)
@@ -180,7 +249,7 @@ class Channel:
             if end.hour == 22:
                 previous = self.ref(end-timedelta(hours=12)).get().to_dict() or {}
             stats = summary(data['events'].values(), previous.get('events',{}).values(), self.watch)
-            parts = data.get('parts') or list(chunks(format_summary(end,stats)))
+            parts = data.get('parts') or parts_for(format_summary(end,stats))
             if 'parts' not in data:
                 update(self.db.transaction(),{'parts':parts})
             for i,part in enumerate(parts):

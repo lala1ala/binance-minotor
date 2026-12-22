@@ -146,3 +146,36 @@ class Tests(unittest.TestCase):
 
     def test_chunks(self):
         self.assertTrue(all(len(s.encode('utf-16-le'))<=7000 for s in rd.chunks('📡'*5100)))
+
+    def test_short_report_has_all_details(self):
+        a = '📈 2h OI 爆增榜\n• TESTUSDT: OI:+12%\n• SECONDUSDT: OI:+2%\n☢️ 极端费率\n• TESTUSDT (正): 0.198%'
+        s = rd.summary([dict(text=a,ts=1)])
+        self.assertEqual(s['symbols'],['TEST'])
+        msg = rd.format_summary(self.t,s)
+        for token in ('SECOND','+12%','+2%','0.198%'):
+            self.assertIn(token,msg)
+        self.assertNotIn(rd.FOLD,msg)
+
+    def test_long_report_names_and_detail(self):
+        a = '📈 2h OI 爆增榜\n'+'\n'.join(
+            f'• SYM{i}USDT: OI:+{i}% ' + 'x'*90 for i in range(80))
+        s = rd.summary([dict(text=a,ts=1)])
+        parts = rd.parts_for(rd.format_summary(self.t,s))
+        self.assertGreater(len(parts),1)
+        for part in parts:
+            self.assertLessEqual(rd.units(part),3800)
+        all_text = '\n'.join(parts)
+        for i in range(80):
+            self.assertIn(f'SYM{i}',all_text.split(rd.FOLD)[0])
+            self.assertEqual(all_text.count(f'OI:+{i}%'),1)
+        rd.post(self.monitor,parts[-1])
+        e = self.http.post.call_args.kwargs['json']['entities'][0]
+        self.assertEqual(e['type'],'expandable_blockquote')
+        self.assertEqual(e['offset']+e['length'],rd.units(parts[-1]))
+
+    def test_short_no_featured(self):
+        s=rd.summary([dict(text='📊 数据完整度: 38/111\n📈 2h OI 爆增榜\n• TESTUSDT: +2%',ts=1)])
+        self.assertFalse(s['symbols'])
+        msg=rd.format_summary(self.t,s)
+        self.assertIn('TEST',msg)
+        self.assertIn('缺 73',msg)
